@@ -1,0 +1,71 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Global Options:
+    Fixed Frame: base_footprint
+    Background Color: 80; 87; 95
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.1
+      Plane Cell Count: 20
+      Alpha: 0.35
+    - Class: rviz_default_plugins/RobotModel
+      Name: RobotModel
+      Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /tetra_preview/robot_description
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+      Alpha: 0.65
+      Visual Enabled: true
+      Collision Enabled: false
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Axes: true
+      Show Names: true
+      Show Arrows: false
+      Marker Scale: 0.38
+      Frames:
+        All Enabled: false
+        base_footprint: {Value: false}
+        base_link:
+          Value: true
+        base_Upperlink: {Value: false}
+        base_l_wheel_link: {Value: false}
+        base_r_wheel_link: {Value: false}
+        camera: {Value: false}
+        camera_bracket_link: {Value: false}
+        camera1_link: {Value: false}
+        camera1_depth_frame: {Value: false}
+        camera1_depth_optical_frame:
+          Value: true
+        front_bumper: {Value: false}
+        imu_link: {Value: false}
+        l_rear_caster_rotate: {Value: false}
+        l_rear_caster_wheel: {Value: false}
+        laser: {Value: false}
+        laser_link2: {Value: false}
+        r_rear_caster_rotate: {Value: false}
+        r_rear_caster_wheel: {Value: false}
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/FocusCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Target Frame: base_footprint
+      Distance: 1.2
+      Focal Point: {X: -0.08, Y: 0, Z: 0.21}
+      Pitch: 0.4
+      Yaw: 0.86
+Window Geometry:
+  Width: 1200
+  Height: 780
+  X: 40
+  Y: 40

@@ -6,6 +6,7 @@
 ## 의존성
 - ament_cmake
 - nav2_bringup
+- nav2_mppi_controller
 
 ## 설치 방법
 1. ROS2 워크스페이스를 설정합니다.
@@ -52,6 +53,28 @@
    ```bash
    ros2 launch tetra_navigation2 slam_launch.py
    ```
+
+### 하향 45° RealSense와 MPPI로 실차 주행
+
+[실행 가이드](../RUN.md)의 세 터미널을 사용합니다. `tetra_navigation.launch.py`에서 `profile:=mppi_45`를 지정하면 `params/navigation.yaml`의 실차 설정에 `params/mppi_45.yaml`을 적용합니다. 후자는 일부 파라미터만 담고 있으므로 단독으로 `params_file`에 넘기지 않습니다.
+
+| 항목 | 기본 실행 | `profile:=mppi_45` |
+|---|---|---|
+| FollowPath | DWB | MPPI Q, DiffDrive, 20 Hz, 500개 후보, 100 × 0.05초 |
+| 로컬 지도 | 5 × 5 m, 스캔과 뎁스 | 5 × 5 m, 스캔과 뎁스 |
+| 글로벌 지도 | 정적 지도, 스캔, 뎁스 | 정적 지도, 스캔 |
+| Collision Monitor | 스캔 | 스캔과 필터링한 뎁스 |
+
+MPPI는 전진 0.30 m/s, 회전 1.0 rad/s 이내의 명령을 계산합니다. 기존 속도 평활화, 감속 영역과 정지 영역을 거칩니다. 실차에서는 Collision Monitor가 낮은 상자를 감지하면 감속하거나 정지할 수 있어 가상 주행의 시간과 궤적이 달라질 수 있습니다.
+
+MPPI 프로필의 `nav_sensor_guard`가 `/cmd_vel_monitored`를 받아 `/cmd_vel_nav2`로 전달합니다. 라이다나 필터링된 뎁스가 끊기면 새 명령을 0으로 바꿉니다. 센서 시간 한도는 `collision_monitor.source_timeout`을 공유합니다. 출력이 끊긴 경우에는 별도로 모터 드라이버가 마지막 Nav2 주행 명령을 0.5초 뒤 폐기합니다. 수동 입력과 도킹 입력은 이 센서 검사 경로를 거치지 않습니다.
+
+### 정지 상태에서 깊이 장애물 확인
+
+RealSense를 켠 bringup을 유지하고 별도 터미널에서 `ros2 launch tetra_navigation2 depth_costmap_test.launch.py`를 실행합니다.
+RViz의 Fixed Frame을 `base_footprint`로 설정하고 Map 표시의 토픽을 `/depth_test/costmap`, Color Scheme을 `costmap`으로 선택합니다.
+RViz에서 `PointCloud2`로 `/camera1/depth/obstacle_points`를 추가하면 장애물 등록에 쓰는 점을 볼 수 있습니다. 필터는 높이 5~70cm, 카메라 거리 1.5m 이내의 점 중 반경 2cm 안에 다른 점이 3개 이상 있는 점을 남깁니다. 반경과 이웃 수는 `params/navigation.yaml`의 `depth_obstacle_filter`에서 조정합니다. 장애물 삭제에는 바닥 점이 포함된 기존 `/camera1/depth/color/points`를 사용합니다.
+차체를 정지한 채 낮은 물체를 놓았다가 치워서 장애물 셀이 표시되고 지워지는지 확인합니다. 시험용 지도는 차체 기준으로 고정되므로 주행 전에는 시험 런치를 종료합니다.
 
 ## 참고
 - ROS2 내비게이션2 공식 문서: [https://navigation.ros.org/](https://navigation.ros.org/)

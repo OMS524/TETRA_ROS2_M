@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="description_dir" default="$(find-pkg-share tetra_description)"/>
+  <group>
+    <push_ros_namespace namespace="tetra_preview"/>
+    <set_remap from="/tf" to="tf"/>
+    <set_remap from="/tf_static" to="tf_static"/>
+
+    <node pkg="robot_state_publisher" exec="robot_state_publisher" on_exit="shutdown">
+      <param name="robot_description" type="str"
+             value="$(command 'xacro &quot;$(var description_dir)/urdf/tetra.xacro&quot; preview_depth_tf:=true')"/>
+    </node>
+    <node pkg="rviz2" exec="rviz2" on_exit="shutdown"
+          args="-d $(var description_dir)/rviz/tetra_model_tf.rviz"/>
+  </group>
+</launch>

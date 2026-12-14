@@ -26,7 +26,7 @@ AIRO-lab 선배님들의 DS4 소스에 맞췄습니다. 기본 실행 모델은 
 선행 저장소를 이 워크스페이스 안에 함께 clone하면 `tetra`, `tetra_description` 등 패키지 이름이 중복됩니다.
 참고용 소스는 별도 경로에 두세요. 아래 빌드 명령은 `--base-paths src/TETRA_ROS2_M`으로 현재 수정본만 선택합니다. 모델은 Gazebo용으로 수정된 버전 대신 `tetra_pkg`의 실물용 URDF를 사용합니다.
 메시 출처·해시는 [DS4-M 모델 기록](tetra_description/meshes/ds4_m/README.md)에 있습니다.
-기본 Xacro는 `meshes/ds4_m/`의 메시만 사용하며, 상위 디렉터리의 DS5-M 메시와 `tetra_bak.xacro`는 실행에 사용하지 않습니다.
+기본 Xacro는 `meshes/ds4_m/`의 본체·바퀴와 설계팀의 전방 카메라 브라켓 조립체 `meshes/cambrk_assy_45.STL`을 사용합니다.
 시각화 모델의 치수와 보정된 모터 상수는 각각 선행 소스 값을 유지했습니다.
 
 ## 설치와 빌드
@@ -155,7 +155,7 @@ IAHRS를 장착했다면 `use_imu:=true imu_port:=/dev/IMU`로 센서 드라이�
 `/home/oms/tetra_ws/src/tetra/tetra_description/urdf/tetra_description.xacro`의 `laser_joint`와 같습니다.
 회전은 수평 약 180°에 해당하며 `lidar_inverted`는 기존 `false`를 유지합니다.
 실제 브래킷을 새로 측정한 값은 아니므로 RViz에서 로봇 앞 장애물이 앞쪽에 표시되는지 확인하세요.
-카메라·보조 센서 TF도 선행 DS4 위치를 사용합니다. 장착된 센서가 다르면 실제 위치로 변경하세요.
+전방 RealSense의 `camera1_link`는 브라켓 CAD에 맞춰 전방 아래 45°로 설정했습니다. [카메라 장착 위치와 좌표 기준](tetra_description/README.md)
 
 ### 3. SLAM과 지도 저장
 
@@ -180,6 +180,10 @@ SLAM을 종료한 뒤 저장한 지도로 Nav2를 실행하세요. SLAM과 AMCL�
 
 ### 4. 내비게이션
 
+45° RealSense 브라켓과 MPPI를 쓰려면 [실차 실행 가이드](RUN.md)를 따르세요.
+브링업에 `enable_realsense:=true`, 아래 Nav2 명령에 `profile:=mppi_45`를 추가합니다.
+MPPI 설정 Q는 로컬 지도에만 뎁스를 넣고 글로벌 지도에는 정적 지도와 스캔을 유지합니다.
+
 ```bash
 ros2 launch tetra_navigation2 tetra_navigation.launch.py map:="$HOME/.ros/tetra/maps/my_map.yaml"
 # 별도 터미널
@@ -193,7 +197,7 @@ RViz에서 실제 위치에 `2D Pose Estimate`를 지정한 뒤 목표를 지정
 패키지에 설치된 지도는 `map_name:=office.yaml`, 외부 지도는 `map:=/절대경로/지도.yaml`로 지정합니다.
 `use_composition:=true`도 지원합니다.
 
-속도 연결은 다음과 같습니다 (모두 `geometry_msgs/msg/Twist`):
+기본 속도 연결은 다음과 같습니다 (모두 `geometry_msgs/msg/Twist`).
 
 ```text
 Nav2 controller / behaviors -> /cmd_vel_raw
@@ -201,14 +205,17 @@ Nav2 controller / behaviors -> /cmd_vel_raw
   -> collision_monitor -> /cmd_vel_nav2 -> TETRA motor driver
 ```
 
-현재 제어기는 **DWB (`dwb_core::DWBLocalPlanner`)**입니다.
+MPPI 프로필은 Collision Monitor 다음에 `/cmd_vel_monitored → nav_sensor_guard → /cmd_vel_nav2`를 거칩니다.
+두 프로필 모두 최종 Nav2 명령이 0.5초간 끊기면 드라이버가 이전 Nav2 주행 명령을 폐기합니다.
+
+프로필을 생략한 기본 제어기는 **DWB (`dwb_core::DWBLocalPlanner`)**입니다.
 직접 제공받은 `/home/oms/tetra_ws/src/tetra/tetra_nav2/param/tetra.yaml`의 DWB 설정,
 progress checker, goal checker, 속도 임계값을 적용했습니다. 원본의 `stateful: Truez`는
 잘못된 문자열이므로 `stateful: true`로 수정했습니다. 제어기·BT navigator·velocity smoother는
 모터의 `odom_topic: /odom`을 직접 사용합니다.
 
 - DWB 내부 상한: `max_vel_x / max_speed_xy = 0.36 m/s`, `max_vel_theta = 2.5 rad/s` (선배 값).
-- 샘플 수: x/y/회전 `20 / 5 / 20`, 예측 시간 `1.7 s`; critic 7개와 가중치도 선배 값.
+- DWB 샘플 수는 x/y/회전 `20 / 5 / 20`이며, 예측 시간은 `1.7 s`입니다. 차체 외곽을 검사하는 ObstacleFootprint를 포함한 critic 8개를 사용합니다.
 - 목표 도달 허용 오차: 거리 `0.25 m`, 방향 `0.25 rad`; 진행 검사: `10 s` 내 `0.5 m`.
 - **최종 velocity_smoother 상한**: 전진 `0.3 m/s`, 후진 `0.2 m/s`, 회전 `±1.0 rad/s` (선배 값).
 - DWB 자체는 `min_vel_x = 0`으로 전진 궤적을 선택합니다. 후진 `0.2 m/s`는 BackUp 같은 동작에도 적용되는 후처리 한도입니다.
@@ -220,9 +227,8 @@ progress checker, goal checker, 속도 임계값을 적용했습니다. 원본�
 
 모터가 충돌 감시 전 Nav2 명령을 직접 받던 연결을 분리했습니다.
 제조사의 `/cmd_vel_nav` 도킹 입력, `/cmd_vel` 수동 입력과 조이스틱은 별도 경로입니다.
-기본 Nav2 costmap과 충돌 감시는 확인된 A2M12의 `/scan`만 사용합니다.
-추가 카메라·보조 라이다·가상 벽 노드를 켜는 것만으로 costmap 관측원이 추가되지는 않습니다.
-그 센서를 사용하려면 `params_file`로 전달할 설정의 관측원과 TF도 구성해야 합니다.
+기본 DWB는 로컬과 글로벌 코스트맵에 모두 뎁스를 반영하고 충돌 감시에는 `/scan`을 사용합니다.
+MPPI 프로필에서는 충돌 감시에도 `/camera1/depth/obstacle_points`를 사용합니다.
 
 Humble에서는 Jazzy의 `velocity_polygon` 대신 고정 stop/slowdown polygon을 사용합니다.
 DS4 본체를 포함하도록 stop 영역은 x [-0.57, 0.32], y ±0.32 m, slowdown 영역은 x [-0.65, 1.3], y ±0.37 m로 설정했습니다.
@@ -262,9 +268,9 @@ AprilTag 도킹은 카메라·태그·충전 스테이션 설치에 맞춘 실�
 | 모델·구동 치수 | 선배 DS4-M STL 6개, 반경 0.1018 m·간격 0.438 m 동일 |
 | 라이다 위치·방향 | xyz `(0.1372, 0, 0.142)`, RPY `(3.14, 3.14, 0)` 동일 |
 | 모터 오도메트리 | 선배처럼 `/odom` 직접 사용, 모터가 odom TF 발행. EKF 실행 제거 |
-| DWB | 평가 항목·가중치·샘플링·목표 허용 오차·진행 검사 동일; `Truez` 오타 수정 |
+| 로컬 제어 | 기본 DWB에 ObstacleFootprint 추가, `profile:=mppi_45`로 MPPI 선택 가능 |
 | AMCL | `tetra_nav2/param/tetra.yaml`의 **전체 AMCL 파라미터 동일** |
-| local / global Costmap | **footprint를 제외한 전체 파라미터 동일**; local VoxelLayer, 5×5 m, 갱신/발행 5/2 Hz; global 1/1 Hz; inflation 둘 다 1.0 m / scaling 2.0 |
+| local / global Costmap | local VoxelLayer, 5×5 m, 갱신/발행 5/2 Hz, global 1/1 Hz. MPPI 프로필에서 뎁스는 로컬에만 반영 |
 | Cartographer SLAM | 선배 `cartographer_2d.lua`의 **Lua 설정 동일**. 현재 `tetra_lds_2d.lua` 이름으로 제공, raw `/odom` 사용 |
 | 라이다 드라이버 | 선배와 같은 `sllidar_ros2` / `sllidar_node`. 사용자가 새로 클론한 소스이므로 선배 복사본과 커밋까지 동일한 것은 아님 |
 | A2M12 연결 설정 | 256000 baud, frame `laser`, inverted=false, angle_compensate=true 동일; `Sensitivity`를 Node에 실제 전달 |
@@ -312,7 +318,7 @@ constraint score 0.65 / global localization score 0.7 등도 선배 값으로 �
 tetra_navigation2/launch/tetra_navigation.launch.py
   -> 이 패키지의 bringup / localization / navigation launch
   -> 설치된 nav2_controller, nav2_planner, nav2_amcl 등 실행
-  -> controller_server가 dwb_core::DWBLocalPlanner 플러그인 로드
+  -> controller_server가 DWB 또는 nav2_mppi_controller::MPPIController 플러그인 로드
   -> tetra_navigation2/params/navigation.yaml로 로봇별 설정 적용
 ```
 
@@ -330,6 +336,8 @@ GitHub의 브랜치 HEAD를 매번 다운로드하거나 실행하는 방식이 
 cd ~/tetra_ws/src/TETRA_ROS2_M
 python3 tests/humble_nav_smoke.py
 python3 tests/humble_nav_smoke.py --composition
+python3 tests/humble_nav_smoke.py --profile mppi_45
+python3 tests/humble_nav_smoke.py --profile mppi_45 --composition
 python3 tests/humble_bringup_smoke.py
 python3 tests/cartographer_smoke.py
 python3 tests/ds4_model_check.py
@@ -337,7 +345,7 @@ python3 tests/ds4_driver_smoke.py
 ```
 
 검사 항목: map_server/AMCL 포함 10개 노드 활성화, 두 navigation 액션 서버,
-실제 DWB 플러그인·critic·목표 오차 조회, FollowPath 요청으로 속도 생성 및 취소 후 정지,
+실제 DWB 또는 MPPI 플러그인·critic·목표 오차 조회, FollowPath 요청으로 속도 생성 및 취소 후 정지,
 명시적 AMCL 초기 위치와 `/odom` 연결, 감속 영역에서 40% 출력, 근거리 정지 및 장애물 제거 후 재개,
 제한보다 큰 명령 입력 시 전진 0.3 m/s·후진 0.2 m/s·회전 ±1.0 rad/s 상한 적용.
 bringup 검사는 별도 도메인 194에서 새 PTY 가상 모터를 연결하여 모터의 `/odom`과 odom TF,

@@ -4,6 +4,7 @@
 Source the built workspace, then run:
     python3 tests/humble_nav_smoke.py
     python3 tests/humble_nav_smoke.py --composition
+    python3 tests/humble_nav_smoke.py --profile mppi_45
 Never starts the TETRA driver or opens a serial port.
 """
 import argparse
@@ -19,8 +20,11 @@ import time
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--composition', action='store_true')
+    parser.add_argument('--profile', choices=['default', 'mppi_45'], default='default')
     parser.add_argument('--domain-id', type=int, default=193)
     args = parser.parse_args()
+    mppi = args.profile == 'mppi_45'
+    controller = 'MPPI' if mppi else 'DWB'
     os.environ['ROS_DOMAIN_ID'] = str(args.domain_id)
     os.environ['ROS_LOCALHOST_ONLY'] = '1'
     if os.environ.get('ROS_DISTRO') != 'humble':
@@ -31,11 +35,13 @@ def main():
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped, Twist
     from lifecycle_msgs.srv import GetState
     from nav2_msgs.action import FollowPath
-    from nav_msgs.msg import Odometry
+    from nav_msgs.msg import OccupancyGrid, Odometry
     from rcl_interfaces.srv import GetParameters
     from rclpy.action import ActionClient
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import LaserScan, PointCloud2
+    from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
+    from std_msgs.msg import Header
     from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 
     work = Path(tempfile.mkdtemp(prefix='tetra-humble-smoke-'))
@@ -68,6 +74,10 @@ def main():
     odom_pub = node.create_publisher(Odometry, 'odom', 10)
     command_pub = node.create_publisher(Twist, 'cmd_vel_raw', 10)
     initial_pose_pub = node.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+    raw_topic = '/camera1/depth/color/points'
+    mark_topic = '/camera1/depth/obstacle_points'
+    raw = node.create_publisher(PointCloud2, raw_topic, qos_profile_sensor_data)
+    floor = [(1.2, 0.0, 0.0)]
     scan = LaserScan()
     scan.header.frame_id = 'laser'
     scan.angle_min = -math.pi
@@ -81,7 +91,8 @@ def main():
     odom.pose.pose.orientation.w = 1.0
     state = {'range': 4.0, 'command': 0.0, 'angular_command': 0.0,
              'output': None, 'angular_output': None, 'received': 0.0,
-             'inject_command': False, 'dwb_commands': 0,
+             'inject_command': False, 'controller_commands': 0,
+             'cloud': floor if mppi else None, 'filtered': None, 'publish_scan': True,
              'localized': False, 'initial_sent': 0.0}
 
     def receive(message):
@@ -97,14 +108,21 @@ def main():
     localization_subscription = node.create_subscription(
         PoseWithCovarianceStamped, 'amcl_pose', localized, 10)
 
+    def receive_filtered(message):
+        state['filtered'] = message
+
+    node.create_subscription(PointCloud2, mark_topic, receive_filtered, qos_profile_sensor_data)
 
     def receive_raw(message):
         # Test commands are disabled during the FollowPath action, so these
         # velocities must have been computed by the live controller.
-        if not state['inject_command'] and message.linear.x > 0.05:
-            assert message.linear.x <= 0.3601, 'DWB linear maximum exceeded'
-            assert abs(message.angular.z) <= 2.5001, 'DWB angular maximum exceeded'
-            state['dwb_commands'] += 1
+        if not state['inject_command']:
+            assert -0.0001 <= message.linear.x <= (0.3001 if mppi else 0.3601), \
+                f'{controller} linear command out of range'
+            assert abs(message.angular.z) <= (1.0001 if mppi else 2.5001), \
+                f'{controller} angular maximum exceeded'
+            if message.linear.x > 0.05:
+                state['controller_commands'] += 1
 
     raw_subscription = node.create_subscription(Twist, 'cmd_vel_raw', receive_raw, 10)
     follow_client = ActionClient(node, FollowPath, 'follow_path')
@@ -115,8 +133,12 @@ def main():
         scan.header.stamp = stamp
         scan.ranges = [state['range']] * 720
         odom.header.stamp = stamp
-        scan_pub.publish(scan)
+        if state['publish_scan']:
+            scan_pub.publish(scan)
         odom_pub.publish(odom)
+        if state['cloud'] is not None:
+            header = Header(frame_id='base_footprint', stamp=stamp)
+            raw.publish(create_cloud_xyz32(header, state['cloud']))
         # Match real operation: AMCL now waits for RViz's initial pose instead
         # of automatically assuming that the robot starts at map origin.
         if 'amcl' in active and not state['localized'] and time.monotonic() - state['initial_sent'] > 1:
@@ -139,6 +161,7 @@ def main():
     proc = subprocess.Popen([
         'ros2', 'launch', 'tetra_navigation2', 'tetra_navigation.launch.py',
         f'map:={work / "map.yaml"}',
+        f'profile:={args.profile}',
         'use_composition:=' + str(args.composition).lower(),
     ], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     names = ['map_server', 'amcl', 'controller_server', 'smoother_server',
@@ -185,15 +208,28 @@ def main():
         request.names = ['FollowPath.plugin', 'general_goal_checker.stateful', 'FollowPath.critics',
                          'general_goal_checker.xy_goal_tolerance',
                          'general_goal_checker.yaw_goal_tolerance', 'odom_topic']
+        if mppi:
+            request.names.extend(['FollowPath.time_steps', 'FollowPath.model_dt',
+                                  'FollowPath.batch_size', 'FollowPath.CostCritic.consider_footprint',
+                                  'FollowPath.motion_model', 'controller_frequency'])
         parameters = parameter_client.call_async(request)
         assert spin_until(parameters.done, 5), 'Controller parameter query timed out'
         values = parameters.result().values
         assert len(values) == len(request.names), 'Controller parameters unavailable'
-        assert values[0].string_value == 'dwb_core::DWBLocalPlanner', 'DWB plugin not selected'
+        if mppi:
+            assert values[0].string_value == 'nav2_mppi_controller::MPPIController'
+            expected_critics = ['ConstraintCritic', 'CostCritic', 'GoalCritic', 'GoalAngleCritic',
+                                'PathAlignCritic', 'PathFollowCritic', 'PathAngleCritic',
+                                'PreferForwardCritic']
+            assert values[6].integer_value == 100 and values[7].double_value == 0.05
+            assert values[8].integer_value == 500 and values[9].bool_value
+            assert values[10].string_value == 'DiffDrive' and values[11].double_value == 20.0
+        else:
+            assert values[0].string_value == 'dwb_core::DWBLocalPlanner', 'DWB plugin not selected'
+            expected_critics = ['RotateToGoal', 'Oscillation', 'BaseObstacle', 'ObstacleFootprint',
+                                'GoalAlign', 'PathAlign', 'PathDist', 'GoalDist']
         assert values[1].type == 1 and values[1].bool_value, 'Goal checker stateful must be boolean true'
-        assert list(values[2].string_array_value) == [
-            'RotateToGoal', 'Oscillation', 'BaseObstacle', 'GoalAlign',
-            'PathAlign', 'PathDist', 'GoalDist'], 'Unexpected DWB critics'
+        assert list(values[2].string_array_value) == expected_critics, f'Unexpected {controller} critics'
         assert values[3].double_value == 0.25 and values[4].double_value == 0.25
         assert values[5].string_value == '/odom', 'Controller must use motor /odom'
 
@@ -217,20 +253,96 @@ def main():
         handle = sent.result()
         assert handle.accepted, 'FollowPath goal rejected'
         result = handle.get_result_async()
-        assert spin_until(lambda: state['dwb_commands'] >= 5 and
+        assert spin_until(lambda: state['controller_commands'] >= 5 and
                           state['output'] is not None and state['output'] > 0.05, 8), \
-            'DWB did not produce velocity through the command chain'
+            f'{controller} did not produce velocity through the command chain'
         assert not result.done(), 'FollowPath stopped unexpectedly'
         cancelled = handle.cancel_goal_async()
         assert spin_until(cancelled.done, 5) and cancelled.result().return_code == 0
         assert spin_until(result.done, 5) and result.result().status == GoalStatus.STATUS_CANCELED
         assert spin_until(lambda: abs(state['output']) < 1e-6, 5), 'Cancellation did not stop velocity'
-        print('PASS: live DWB plugin / critics, FollowPath velocity generation and cancellation', flush=True)
+        print(f'PASS: live {controller} plugin / critics, FollowPath velocity generation and cancellation',
+              flush=True)
 
         state['inject_command'] = True
         state['command'] = 0.2
         assert spin_until(lambda: state['output'] is not None and state['output'] > 0.05, 8), 'Clear scan did not pass velocity'
-        print('PASS: controller input -> smoother -> collision monitor -> cmd_vel_nav2', flush=True)
+        print('PASS: controller input passes through smoother and collision monitor to cmd_vel_nav2',
+              flush=True)
+
+        def expected_costmaps(topic):
+            namespaces = {ep.node_namespace for ep in node.get_subscriptions_info_by_topic(topic)}
+            return '/local_costmap' in namespaces and ('/global_costmap' in namespaces) != mppi
+
+        assert spin_until(lambda: expected_costmaps(raw_topic) and expected_costmaps(mark_topic)
+                          and node.count_publishers(mark_topic) == 1, 5), \
+            f'Unexpected depth marking or clearing subscriptions for {args.profile}'
+
+        # Four close points support one another. Floor points must be removed before
+        # counting neighbors, even if within 2 cm of a point above the cutoff.
+        def cluster(x):
+            return [(x, y, z) for y in (0.0, 0.005) for z in (0.2, 0.205)]
+
+        noise = [(1.0, 0.0, 0.051), (1.0, 0.0, 0.047), (1.0, 0.004, 0.047),
+                 (1.0, -0.004, 0.047), (0.5, 0.1, 0.2)]
+        state['cloud'] = None  # Do not supersede the test sample with a floor-only frame.
+        header = Header(frame_id='base_footprint', stamp=node.get_clock().now().to_msg())
+        raw.publish(create_cloud_xyz32(header, cluster(0.8) + noise))
+        assert spin_until(lambda: state['filtered'] is not None and
+                          state['filtered'].header == header, 5), 'No matching filtered marking cloud'
+        assert state['filtered'].width == 4, 'Unexpected point count after floor and noise filtering'
+        print(f'PASS: {args.profile} depth subscriptions, floor and noise filtering', flush=True)
+
+        if mppi:
+            # Hold the depth target still across both costmap publication periods.
+            # LiDAR only sees the 4 m perimeter of the otherwise empty test map.
+            grids = {}
+
+            def receive_grid(grid):
+                grids[grid.header.frame_id] = (time.monotonic(), grid)
+
+            def lethal_near(grid, x, radius):
+                info = grid.info
+                origin = info.origin.position
+                col = math.floor((x - origin.x) / info.resolution)
+                row = math.floor(-origin.y / info.resolution)
+                r = math.ceil(radius / info.resolution)
+                assert r <= col < info.width - r and r <= row < info.height - r
+                return any(100 in grid.data[i * info.width + col - r:i * info.width + col + r + 1]
+                           for i in range(row - r, row + r + 1))
+
+            for name in ('local_costmap', 'global_costmap'):
+                node.create_subscription(OccupancyGrid, f'/{name}/costmap', receive_grid, 1)
+            state['cloud'] = cluster(0.8)
+            assert spin_until(lambda: 'odom' in grids and lethal_near(grids['odom'][1], 0.8, 0.1), 6), \
+                'Local costmap did not mark the depth target'
+            check_after = time.monotonic() + 1.0
+            assert spin_until(lambda: 'map' in grids and grids['map'][0] >= check_after, 5), \
+                'Global costmap did not update'
+            assert not lethal_near(grids['map'][1], 0.0, 2.0), 'Depth target leaked into global costmap'
+            assert abs(state['output'] - 0.08) < 0.005, 'Depth obstacle did not slow motion'
+            print('PASS: filtered target marked locally only, depth slowdown with clear LiDAR', flush=True)
+
+            state['cloud'] = cluster(0.25)
+            changed_at = time.monotonic()
+            assert spin_until(lambda: state['received'] > changed_at + 0.2 and
+                              abs(state['output']) < 1e-6, 4), 'Depth obstacle did not stop motion'
+            state['cloud'] = floor
+            assert spin_until(lambda: state['output'] > 0.05, 4), 'Clear depth did not restore motion'
+            state['cloud'] = None
+            changed_at = time.monotonic()
+            assert spin_until(lambda: state['received'] > changed_at + 0.4 and
+                              abs(state['output']) < 1e-6, 2), 'Depth timeout did not send zero velocity'
+            state['cloud'] = floor
+            assert spin_until(lambda: state['output'] > 0.05, 4), 'Fresh depth did not restore motion'
+            state['publish_scan'] = False
+            changed_at = time.monotonic()
+            assert spin_until(lambda: state['received'] > changed_at + 0.4 and
+                              abs(state['output']) < 1e-6, 2), 'Scan timeout did not send zero velocity'
+            state['publish_scan'] = True
+            assert spin_until(lambda: state['output'] > 0.05, 4), 'Fresh scan did not restore motion'
+            print('PASS: close depth obstacle, lost camera or lost scan each stop motion', flush=True)
+
         state['range'] = 0.8  # Outside the stop polygon, inside the forward slowdown polygon.
         changed_at = time.monotonic()
         assert spin_until(lambda: state['received'] > changed_at + 0.3 and
@@ -256,6 +368,7 @@ def main():
             target = math.copysign(1.0, angular)
             assert spin_until(lambda: abs(state['angular_output'] - target) < 0.01, 5), 'Turn cap not applied'
         print('PASS: Nav2 limits forward 0.3 m/s, reverse 0.2 m/s, rotation +/-1.0 rad/s', flush=True)
+
     finally:
         state['command'] = 0.0
         state['angular_command'] = 0.0

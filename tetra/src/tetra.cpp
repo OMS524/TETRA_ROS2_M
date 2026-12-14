@@ -90,6 +90,9 @@ bool m_bFlag_joy_enable = false;
 
 // Flags to control callback execution
 bool m_bpending_ = true;
+// The Nav2 chain normally publishes at 20 Hz. Do not latch its last nonzero
+// command if navigation exits or its final publisher disappears.
+auto nav_command_deadline = std::chrono::steady_clock::time_point::max();
 // Mutex to protect flag updates
 std::mutex mutex_;
 
@@ -308,19 +311,18 @@ public:
 	void velCallback2(const geometry_msgs::msg::Twist::SharedPtr vel)
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		m_bpending_ = true;
         	//RCLCPP_INFO(this->get_logger(), "Executing velCallback2 !!!!");
         	linear = vel->linear.x;
         	angular = vel->angular.z;
 
-		if(linear == 0.0 && angular == 0.0)
-		{
-			m_bpending_ = false;
-		}
+		m_bpending_ = linear != 0.0 || angular != 0.0;
+		nav_command_deadline = m_bpending_ ? std::chrono::steady_clock::now() + 500ms :
+			std::chrono::steady_clock::time_point::max();
 
 	}
 	void Manual_velCallback(const geometry_msgs::msg::Twist::SharedPtr vel)
 	{
+		nav_command_deadline = std::chrono::steady_clock::time_point::max();
 		linear = vel->linear.x;
 		angular = vel->angular.z;
 
@@ -391,6 +393,7 @@ public:
 			}
 			
 			//Velocity Command//
+			nav_command_deadline = std::chrono::steady_clock::time_point::max();
 			linear = (joy_linear * (double)joy->axes[1] + bt_linear) / 3.0;
 			////Two Hand Joystick
 			angular = ((double)joy_angular * (joy->axes[1] >= 0 ? joy->axes[2] : (joy->axes[2] * -1) ) + bt_angular) / 3.0;
@@ -636,6 +639,12 @@ int main(int argc, char * argv[])
 	while (rclcpp::ok() && !stop_requested)
 	{
 		rclcpp::spin_some(node);
+		if (std::chrono::steady_clock::now() >= nav_command_deadline) {
+			linear = angular = control_linear = control_angular = 0.0;
+			m_bpending_ = false;
+			nav_command_deadline = std::chrono::steady_clock::time_point::max();
+			RCLCPP_WARN(node->get_logger(), "Nav2 velocity timed out; stopped");
+		}
 		
 		input_linear  = linear;
 		input_angular = angular;

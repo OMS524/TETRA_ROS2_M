@@ -151,6 +151,12 @@ def main():
         print('PASS: standard /cmd_vel reaches motor commands without remapping', flush=True)
         pump(0.5, angular=0.5)
         assert 'BE-109;109' in controller.commands, 'Wrong DS4-M wheel separation / ASCII velocity'
+        pump(0.8)  # Simulate loss of the final Nav2 publisher without an explicit stop.
+        first = len(controller.commands)
+        pump(0.2)
+        after_timeout = [cmd for cmd in controller.commands[first:] if cmd.startswith('BE')]
+        assert after_timeout and all(cmd == 'BE0;0' for cmd in after_timeout), after_timeout
+        print('PASS: driver stops on loss of Nav2 commands', flush=True)
         controller.step = [0, 10, 0]  # Moving forward in body frame at yaw +90 degrees.
         pump(0.5, angular=0.0)
         assert all(0.1 < msg.twist.twist.linear.x < 1.0 for msg in received[-5:])
